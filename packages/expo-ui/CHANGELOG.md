@@ -1,5 +1,11 @@
 # Changelog
 
+## 59.0.2
+
+### Patch Changes
+
+- [Android] Fix `RNHostView` logging `view already removed from parent!` when its child unmounts. ([#55492](https://github.com/expo/expo/pull/55492) by [@nishan-agent](https://github.com/nishan-agent))
+
 ## 59.0.1
 
 ### Patch Changes
