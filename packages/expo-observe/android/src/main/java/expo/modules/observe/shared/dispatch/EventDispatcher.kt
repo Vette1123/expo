@@ -4,7 +4,9 @@ import android.util.Log
 import expo.modules.observe.shared.AppMetrics
 import expo.modules.observe.shared.ObserveConsent
 import expo.modules.observe.BuildConfig
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -14,6 +16,8 @@ import okio.GzipSink
 import okio.buffer
 import kotlin.coroutines.resume
 
+// Uploads run on `Dispatchers.IO` because `call.execute()` blocks its thread. The callers are on the
+// queue that the async functions of all Expo modules share, and those would wait for the upload.
 // TODO: Make this safe for concurrent usage
 internal class EventDispatcher(
   val projectId: String,
@@ -39,23 +43,25 @@ internal class EventDispatcher(
    * fail again), transport errors collapse to `Retryable(null)` (transient by definition).
    */
   suspend fun dispatch(events: List<Event>): DispatchResult =
-    suspendCancellableCoroutine { continuation ->
-      if (events.isEmpty()) {
-        // Empty input isn't a server response - signal success.
-        continuation.resume(DispatchResult.Success)
-        return@suspendCancellableCoroutine Unit
+    withContext(Dispatchers.IO) {
+      suspendCancellableCoroutine { continuation ->
+        if (events.isEmpty()) {
+          // Empty input isn't a server response - signal success.
+          continuation.resume(DispatchResult.Success)
+          return@suspendCancellableCoroutine Unit
+        }
+        val clientId = AppMetrics.host.clientId()
+        val body = try {
+          OTRequestBody(
+            resourceMetrics = events.map { it.toOTEvent(clientId) }
+          ).toJson()
+        } catch (e: Exception) {
+          Log.w(OBSERVE_TAG, "Encoding metrics request body failed: ${e.message}")
+          continuation.resume(DispatchResult.NonRetryableFailure("encoding error: ${e.message}"))
+          return@suspendCancellableCoroutine Unit
+        }
+        executePost(continuation, metricsEndpointUrl(), body)
       }
-      val clientId = AppMetrics.host.clientId()
-      val body = try {
-        OTRequestBody(
-          resourceMetrics = events.map { it.toOTEvent(clientId) }
-        ).toJson()
-      } catch (e: Exception) {
-        Log.w(OBSERVE_TAG, "Encoding metrics request body failed: ${e.message}")
-        continuation.resume(DispatchResult.NonRetryableFailure("encoding error: ${e.message}"))
-        return@suspendCancellableCoroutine Unit
-      }
-      executePost(continuation, metricsEndpointUrl(), body)
     }
 
   /**
@@ -63,23 +69,25 @@ internal class EventDispatcher(
    * OTLP wire shape — there is no legacy logs endpoint.
    */
   suspend fun dispatchLogs(events: List<Event>): DispatchResult =
-    suspendCancellableCoroutine { continuation ->
-      val clientId = AppMetrics.host.clientId()
-      val resourceLogs = events
-        .filter { it.logs.isNotEmpty() }
-        .map { it.toOTResourceLogs(clientId) }
-      if (resourceLogs.isEmpty()) {
-        continuation.resume(DispatchResult.Success)
-        return@suspendCancellableCoroutine Unit
+    withContext(Dispatchers.IO) {
+      suspendCancellableCoroutine { continuation ->
+        val clientId = AppMetrics.host.clientId()
+        val resourceLogs = events
+          .filter { it.logs.isNotEmpty() }
+          .map { it.toOTResourceLogs(clientId) }
+        if (resourceLogs.isEmpty()) {
+          continuation.resume(DispatchResult.Success)
+          return@suspendCancellableCoroutine Unit
+        }
+        val body = try {
+          OTLogsRequestBody(resourceLogs = resourceLogs).toJson()
+        } catch (e: Exception) {
+          Log.w(OBSERVE_TAG, "Encoding logs request body failed: ${e.message}")
+          continuation.resume(DispatchResult.NonRetryableFailure("encoding error: ${e.message}"))
+          return@suspendCancellableCoroutine Unit
+        }
+        executePost(continuation, logsEndpointUrl(), body)
       }
-      val body = try {
-        OTLogsRequestBody(resourceLogs = resourceLogs).toJson()
-      } catch (e: Exception) {
-        Log.w(OBSERVE_TAG, "Encoding logs request body failed: ${e.message}")
-        continuation.resume(DispatchResult.NonRetryableFailure("encoding error: ${e.message}"))
-        return@suspendCancellableCoroutine Unit
-      }
-      executePost(continuation, logsEndpointUrl(), body)
     }
 
   /**
@@ -87,23 +95,25 @@ internal class EventDispatcher(
    * session's spans plus the event holding that session's resource metadata.
    */
   suspend fun dispatchSpans(batches: List<SpanBatch>): DispatchResult =
-    suspendCancellableCoroutine { continuation ->
-      if (batches.isEmpty()) {
-        // Empty input isn't a server response - signal success.
-        continuation.resume(DispatchResult.Success)
-        return@suspendCancellableCoroutine Unit
+    withContext(Dispatchers.IO) {
+      suspendCancellableCoroutine { continuation ->
+        if (batches.isEmpty()) {
+          // Empty input isn't a server response - signal success.
+          continuation.resume(DispatchResult.Success)
+          return@suspendCancellableCoroutine Unit
+        }
+        val clientId = AppMetrics.host.clientId()
+        val body = try {
+          OTTracesRequestBody(
+            resourceSpans = batches.map { it.event.toOTResourceSpans(clientId, it.spans) }
+          ).toJson()
+        } catch (e: Exception) {
+          Log.w(OBSERVE_TAG, "Encoding traces request body failed: ${e.message}")
+          continuation.resume(DispatchResult.NonRetryableFailure("encoding error: ${e.message}"))
+          return@suspendCancellableCoroutine Unit
+        }
+        executePost(continuation, tracesEndpointUrl(), body)
       }
-      val clientId = AppMetrics.host.clientId()
-      val body = try {
-        OTTracesRequestBody(
-          resourceSpans = batches.map { it.event.toOTResourceSpans(clientId, it.spans) }
-        ).toJson()
-      } catch (e: Exception) {
-        Log.w(OBSERVE_TAG, "Encoding traces request body failed: ${e.message}")
-        continuation.resume(DispatchResult.NonRetryableFailure("encoding error: ${e.message}"))
-        return@suspendCancellableCoroutine Unit
-      }
-      executePost(continuation, tracesEndpointUrl(), body)
     }
 
   private fun executePost(

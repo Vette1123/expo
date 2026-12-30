@@ -4,8 +4,12 @@ import expo.modules.observe.shared.AppMetrics
 import expo.modules.observe.shared.AppMetricsHost
 import expo.modules.observe.shared.ObserveConsent
 import io.mockk.*
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
@@ -20,6 +24,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
@@ -77,6 +83,36 @@ class EventDispatcherTest {
 
       assertEquals(DispatchResult.RetryableFailure(retryAfterMs = null), result)
       assertEquals(0, mockServer.requestCount)
+    }
+
+  @Test
+  fun `a request in flight leaves the calling thread free`() =
+    runTest {
+      val answer = CountDownLatch(1)
+      mockServer.dispatcher = object : Dispatcher() {
+        override fun dispatch(request: RecordedRequest): MockResponse {
+          answer.await(5, TimeUnit.SECONDS)
+          return MockResponse().setResponseCode(200).setBody("{}")
+        }
+      }
+      val caller = Executors.newSingleThreadExecutor()
+
+      try {
+        val result = CoroutineScope(caller.asCoroutineDispatcher()).async {
+          eventDispatcher.dispatch(listOf(createTestEvent()))
+        }
+        requireNotNull(mockServer.takeRequest(5, TimeUnit.SECONDS)) { "Expected a request" }
+
+        val callerIsFree = CountDownLatch(1)
+        caller.execute { callerIsFree.countDown() }
+        assertTrue("The upload holds the calling thread", callerIsFree.await(1, TimeUnit.SECONDS))
+
+        answer.countDown()
+        assertEquals(DispatchResult.Success, result.await())
+      } finally {
+        answer.countDown()
+        caller.shutdown()
+      }
     }
 
   @Test
