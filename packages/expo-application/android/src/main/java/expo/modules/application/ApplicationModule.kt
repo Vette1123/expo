@@ -61,9 +61,26 @@ class ApplicationModule : Module() {
   }
 
   @JS
-  suspend fun getInstallReferrerAsync(): String = suspendCancellableCoroutine { continuation ->
+  suspend fun getInstallReferrerAsync(): String = withContext(Dispatchers.IO) {
     val referrerClient = InstallReferrerClient.newBuilder(androidContext).build()
+    try {
+      connect(referrerClient)
+      // This binder call waits for the Play Store, so it is not made in the listener, which runs on the main thread
+      val installReferrer: String? = try {
+        referrerClient.installReferrer.installReferrer
+      } catch (e: RemoteException) {
+        throw ApplicationInstallReferrerRemoteException(e)
+      } catch (e: IllegalStateException) {
+        // The service disconnected after the connection was established
+        throw ApplicationInstallReferrerServiceDisconnectedException()
+      }
+      installReferrer.toString()
+    } finally {
+      referrerClient.endConnection()
+    }
+  }
 
+  private suspend fun connect(referrerClient: InstallReferrerClient): Unit = suspendCancellableCoroutine { continuation ->
     val listener = object : InstallReferrerStateListener {
       override fun onInstallReferrerSetupFinished(responseCode: Int) {
         if (!continuation.isActive) {
@@ -72,13 +89,7 @@ class ApplicationModule : Module() {
 
         when (responseCode) {
           InstallReferrerClient.InstallReferrerResponse.OK -> {
-            // Connection established and response received
-            try {
-              val installReferrer: String? = referrerClient.installReferrer.installReferrer
-              continuation.resume(installReferrer.toString())
-            } catch (e: RemoteException) {
-              continuation.resumeWithException(ApplicationInstallReferrerRemoteException(e))
-            }
+            continuation.resume(Unit)
           }
 
           InstallReferrerClient.InstallReferrerResponse.FEATURE_NOT_SUPPORTED -> {
@@ -91,7 +102,6 @@ class ApplicationModule : Module() {
             continuation.resumeWithException(ApplicationInstallReferrerException(responseCode))
           }
         }
-        referrerClient.endConnection()
       }
 
       override fun onInstallReferrerServiceDisconnected() {
